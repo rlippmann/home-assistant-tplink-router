@@ -373,6 +373,9 @@
       "wifi_client_online_time": {
         "name": "Çevrimiçi süre"
       },
+      "client_last_seen": {
+        "name": "Son görülme"
+      },
       "port_link_speed": {
         "name": "Port {port} hızı"
       },

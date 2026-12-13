@@ -96,6 +96,8 @@ STABLE_ENTITY_OBJECT_IDS: dict[str, str] = {
     "wifi_client_packets_sent": "Packets sent",
     "wifi_client_packets_received": "Packets received",
     "wifi_client_online_time": "Online time",
+    # sensors — per-client, any model (enabled by default; stale-client cleanup reads it)
+    "client_last_seen": "Last seen",
     # Shared kinds (one key, many entities) — object_id still includes the instance
     # via placeholders / _stable_object_id on the entity (port number, VPN name).
     "port_connectivity": "Port {port} connectivity",

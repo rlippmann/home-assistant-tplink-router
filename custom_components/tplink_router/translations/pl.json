@@ -373,6 +373,9 @@
       "wifi_client_online_time": {
         "name": "Czas online"
       },
+      "client_last_seen": {
+        "name": "Ostatnio widziany"
+      },
       "port_link_speed": {
         "name": "Prędkość portu {port}"
       },

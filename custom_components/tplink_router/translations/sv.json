@@ -373,6 +373,9 @@
       "wifi_client_online_time": {
         "name": "Tid online"
       },
+      "client_last_seen": {
+        "name": "Senast sedd"
+      },
       "port_link_speed": {
         "name": "Porthastighet {port}"
       },

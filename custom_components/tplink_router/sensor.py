@@ -5,6 +5,7 @@ from operator import attrgetter
 from typing import Any
 from datetime import datetime
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorStateClass,
     SensorEntity,
@@ -22,6 +23,7 @@ from homeassistant.const import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo, format_mac
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -852,6 +854,50 @@ def update_wifi_client_sensors(
         async_add_entities(new_entities)
 
 
+# Unique-id suffix of the per-client "Last seen" sensor, used to restore it at setup.
+LAST_SEEN_KEY = "last_seen"
+
+
+def _client_present(client: Device) -> bool:
+    """A client counts as seen when the router lists it and does not mark it inactive."""
+    return client.active is not False
+
+
+@callback
+def update_last_seen_sensors(
+    coordinator: TPLinkRouterCoordinator,
+    async_add_entities: AddEntitiesCallback,
+    tracked: set[str],
+) -> None:
+    """Add a Last seen sensor the first time the router reports each client."""
+    new_entities = []
+    for client in coordinator.status.devices:
+        if not _client_present(client):
+            continue
+        mac = format_mac(client.macaddr)
+        if mac not in tracked:
+            tracked.add(mac)
+            new_entities.append(TPLinkClientLastSeenSensor(coordinator, mac, client.hostname))
+    if new_entities:
+        async_add_entities(new_entities)
+
+
+def _restorable_last_seen_macs(
+    hass: HomeAssistant, entry: ConfigEntry, coordinator: TPLinkRouterCoordinator
+) -> list[str]:
+    """MACs of clients whose Last seen sensor is in the entity registry from an earlier run."""
+    prefix = f"{coordinator.unique_id}_{DOMAIN}_"
+    suffix = f"_{LAST_SEEN_KEY}"
+    return [
+        reg_entry.unique_id[len(prefix):-len(suffix)]
+        for reg_entry in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if reg_entry.domain == "sensor"
+        and reg_entry.unique_id.startswith(prefix)
+        and reg_entry.unique_id.endswith(suffix)
+        and len(reg_entry.unique_id) > len(prefix) + len(suffix)
+    ]
+
+
 def _status_sensor_types(status) -> tuple[TPLinkRouterSensorConfig, ...]:
     """Return status sensors whose value is reported (not None) for this device."""
     return tuple(sensor for sensor in SENSOR_TYPES if sensor.value(status) is not None)
@@ -892,6 +938,16 @@ async def async_setup_entry(
     # Mesh / per-client Wi-Fi sensors attach to client devices the tracker owns.
     support_tracker = entry.data.get(CONF_SUPPORT_TRACKER, True)
 
+    tracked_last_seen: set[str] = set()
+    if support_tracker:
+        # Re-add sensors of clients the router does not report right now, so their
+        # last time stays visible (restored) instead of the entity going missing.
+        tracked_last_seen.update(_restorable_last_seen_macs(hass, entry, coordinator))
+        if tracked_last_seen:
+            async_add_entities(
+                [TPLinkClientLastSeenSensor(coordinator, mac) for mac in tracked_last_seen]
+            )
+
     @callback
     def coordinator_updated():
         nonlocal wifi_summary_added
@@ -914,6 +970,7 @@ async def async_setup_entry(
             if new_wifi:
                 async_add_entities(new_wifi)
         if support_tracker:
+            update_last_seen_sensors(coordinator, async_add_entities, tracked_last_seen)
             for config in MESH_NODE_SENSOR_TYPES:
                 update_mesh_sensor_items(
                     coordinator,
@@ -1214,6 +1271,76 @@ class TPLinkWifiClientSensor(
     @property
     def available(self) -> bool:
         return super().available and self.native_value is not None
+
+
+class TPLinkClientLastSeenSensor(
+    TPLinkStableObjectIdMixin, CoordinatorEntity[TPLinkRouterCoordinator], RestoreSensor
+):
+    """When the router last reported a client as connected (device is that client).
+
+    Updated on every poll that lists the client, and restored across restarts so
+    the time survives them. Enabled by default, unlike the other per-client
+    sensors: removing stale clients relies on it. It stays available while the
+    router is unreachable, because the last time it saw the client is still true.
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "client_last_seen"
+
+    def __init__(
+        self, coordinator: TPLinkRouterCoordinator, mac: str, hostname: str = ""
+    ) -> None:
+        super().__init__(coordinator)
+        self._mac = mac
+        self._hostname = hostname
+        self._attr_unique_id = f"{coordinator.unique_id}_{DOMAIN}_{mac}_{LAST_SEEN_KEY}"
+        self._attr_native_value: datetime | None = None
+        self._update_from_status()
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """The client's device, which Home Assistant matches to its tracker by MAC.
+
+        Always named: a device created without a name takes the config entry
+        title (the router's name). Prefer the hostname, then the existing device
+        name, and fall back to the MAC only for a new device, like the tracker.
+        """
+        name = self._hostname
+        if not name and self.hass is not None:
+            existing = dr.async_get(self.hass).async_get_device(
+                connections={(CONNECTION_NETWORK_MAC, self._mac)}
+            )
+            name = existing.name if existing is not None else None
+        return DeviceInfo(connections={(CONNECTION_NETWORK_MAC, self._mac)}, name=name or self._mac)
+
+    def _update_from_status(self) -> None:
+        # A failed poll keeps the previous status: it does not mean the client was seen.
+        if not self.coordinator.last_update_success:
+            return
+        if any(
+            _client_present(client) and format_mac(client.macaddr) == self._mac
+            for client in self.coordinator.status.devices
+        ):
+            self._attr_native_value = dt_util.utcnow()
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if self._attr_native_value is not None:
+            return
+        last = await self.async_get_last_sensor_data()
+        if last is not None and isinstance(last.native_value, datetime):
+            self._attr_native_value = last.native_value
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._update_from_status()
+        super()._handle_coordinator_update()
+
+    @property
+    def available(self) -> bool:
+        return True
 
 
 _WIFI_NETWORK_LABELS = {"host": "Main", "guest": "Guest", "iot": "IoT"}
